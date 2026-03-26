@@ -1,0 +1,300 @@
+# RTX 4090 single-GPU variant for SGLang v0.5.6 on CUDA 12.4.
+ARG CUDA_VERSION=12.4.1
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu22.04 AS base
+
+ARG TARGETARCH
+ARG BUILD_TYPE=base
+ARG BRANCH_TYPE=remote
+
+ARG BUILD_AND_DOWNLOAD_PARALLEL=8
+ARG SGL_KERNEL_VERSION=0.3.18.post2
+ARG SGL_VERSION=0.5.6
+ARG USE_LATEST_SGLANG=0
+ARG PIP_DEFAULT_INDEX
+ARG UBUNTU_MIRROR
+ARG GITHUB_ARTIFACTORY=github.com
+ARG INSTALL_FLASHINFER_JIT_CACHE=0
+ARG FLASHINFER_VERSION=0.5.3
+ARG TORCH_VERSION=2.9.1
+ARG TORCHAUDIO_VERSION=2.9.1
+ARG TORCHVISION_VERSION=0.24.1
+ARG SGL_NVSHMEM_VERSION=3.3.20
+ARG SGL_NCCL_VERSION=2.27.5
+ARG SGL_CUDNN_VERSION=9.10.2.21
+ARG SGL_CUTLASS_DSL_VERSION=4.2.1
+ARG CUDA_PYTHON_VERSION=13.0.3
+ARG CUDA_BINDINGS_VERSION=13.0.3
+ARG CUDA_PATHFINDER_VERSION=1.3.2
+ARG NVIDIA_CUDNN_FRONTEND_VERSION=1.16.0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda \
+    FLASHINFER_VERSION=${FLASHINFER_VERSION}
+# Add GKE default lib and bin locations.
+ENV PATH="${PATH}:/usr/local/nvidia/bin" \
+    LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:/usr/local/nvidia/lib:/usr/local/nvidia/lib64"
+
+# Replace Ubuntu sources if it is specified
+RUN if [ -n "$UBUNTU_MIRROR" ]; then \
+    ubuntu_mirror="${UBUNTU_MIRROR%/}" && \
+    case "$ubuntu_mirror" in \
+      */ubuntu) ubuntu_source="$ubuntu_mirror" ;; \
+      *) ubuntu_source="$ubuntu_mirror/ubuntu" ;; \
+    esac && \
+    sed -i "s|http://archive.ubuntu.com/ubuntu|$ubuntu_source|g" /etc/apt/sources.list && \
+    sed -i "s|http://security.ubuntu.com/ubuntu|$ubuntu_source|g" /etc/apt/sources.list; \
+  fi
+
+RUN --mount=type=cache,target=/var/cache/apt apt-get -o Acquire::Retries=5 update \
+ && apt-get -o Acquire::Retries=5 install -y wget \
+ && apt-get -o Acquire::Retries=5 install -y software-properties-common \
+ && add-apt-repository ppa:deadsnakes/ppa -y \
+ && apt-get -o Acquire::Retries=5 update \
+ && apt-get -o Acquire::Retries=5 install -y python3.12-full python3.12-dev python3.10-venv \
+ && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.10 1 \
+ && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 2 \
+ && update-alternatives --set python3 /usr/bin/python3.12 \
+ && wget https://bootstrap.pypa.io/get-pip.py \
+ && python3 get-pip.py \
+ # Fix for `apt-add-repository`
+ && cd /usr/lib/python3/dist-packages/ \
+ && ln -s apt_pkg.cpython-310-*-linux-gnu.so apt_pkg.so
+
+# Set timezone and install all packages
+RUN --mount=type=cache,target=/var/cache/apt echo 'tzdata tzdata/Areas select America' | debconf-set-selections \
+ && echo 'tzdata tzdata/Zones/America select Los_Angeles' | debconf-set-selections \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    tzdata \
+    software-properties-common netcat-openbsd unzip openssh-server \
+    curl wget lsof zsh ccache tmux htop git-lfs tree \
+    build-essential cmake perl \
+    libopenmpi-dev libnuma1 libnuma-dev numactl \
+    libgoogle-glog-dev libgtest-dev libjsoncpp-dev libunwind-dev \
+    libboost-all-dev libssl-dev \
+    libgrpc-dev libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc \
+    pybind11-dev \
+    libhiredis-dev libcurl4-openssl-dev \
+    libczmq4 libczmq-dev \
+    patchelf \
+ && ln -sf /usr/bin/python3.12 /usr/bin/python \
+ && rm -rf /var/lib/apt/lists/* \
+ && apt-get clean
+
+# Replace pip global cache if it is specified
+RUN if [ -n "${PIP_DEFAULT_INDEX}" ]; then \
+    python3 -m pip config set global.index-url ${PIP_DEFAULT_INDEX}; \
+fi
+
+FROM scratch AS local_src
+COPY . /src
+
+FROM base AS build-image
+# Install SGLang
+WORKDIR /sgl-workspace
+ARG BRANCH_TYPE
+ARG BUILD_TYPE
+ARG CUDA_VERSION
+ARG BUILD_AND_DOWNLOAD_PARALLEL
+ARG SGL_KERNEL_VERSION
+ARG SGL_VERSION
+ARG USE_LATEST_SGLANG
+ARG INSTALL_FLASHINFER_JIT_CACHE
+ARG FLASHINFER_VERSION
+ARG SGL_NVSHMEM_VERSION
+ARG GITHUB_ARTIFACTORY
+ARG TORCH_VERSION
+ARG TORCHAUDIO_VERSION
+ARG TORCHVISION_VERSION
+ARG SGL_NCCL_VERSION
+ARG SGL_CUDNN_VERSION
+ARG SGL_CUTLASS_DSL_VERSION
+ARG CUDA_PYTHON_VERSION
+ARG CUDA_BINDINGS_VERSION
+ARG CUDA_PATHFINDER_VERSION
+ARG NVIDIA_CUDNN_FRONTEND_VERSION
+COPY --from=local_src /src /tmp/local_src
+RUN if [ "$USE_LATEST_SGLANG" = "1" ]; then \
+        echo "Dockerfile.cuda12.4.4090 is pinned to sglang v0.5.6; USE_LATEST_SGLANG=1 is unsupported." && exit 1; \
+    elif [ "$BUILD_TYPE" != "base" ] && [ "$BUILD_TYPE" != "checkpoint-engine" ] && [ "$BUILD_TYPE" != "diffusion" ] && [ "$BUILD_TYPE" != "dev" ] && [ "$BUILD_TYPE" != "test" ] && [ "$BUILD_TYPE" != "tracing" ]; then \
+        echo "Unsupported BUILD_TYPE=$BUILD_TYPE. Valid values for sglang v0.5.6 are: base, checkpoint-engine, diffusion, dev, test, tracing." && exit 1; \
+    elif [ "$SGL_VERSION" != "0.5.6" ] || [ "$SGL_KERNEL_VERSION" != "0.3.18.post2" ] || [ "$FLASHINFER_VERSION" != "0.5.3" ] || [ "$TORCH_VERSION" != "2.9.1" ] || [ "$TORCHAUDIO_VERSION" != "2.9.1" ] || [ "$TORCHVISION_VERSION" != "0.24.1" ] || [ "$SGL_NCCL_VERSION" != "2.27.5" ] || [ "$SGL_CUDNN_VERSION" != "9.10.2.21" ] || [ "$SGL_NVSHMEM_VERSION" != "3.3.20" ] || [ "$SGL_CUTLASS_DSL_VERSION" != "4.2.1" ] || [ "$CUDA_PYTHON_VERSION" != "13.0.3" ] || [ "$CUDA_BINDINGS_VERSION" != "13.0.3" ] || [ "$CUDA_PATHFINDER_VERSION" != "1.3.2" ] || [ "$NVIDIA_CUDNN_FRONTEND_VERSION" != "1.16.0" ]; then \
+        echo "Dockerfile.cuda12.4.4090 is pinned to the validated sglang 0.5.6 / torch 2.9.1 / flashinfer 0.5.3 dependency set; update the file itself instead of overriding core version args." && exit 1; \
+    elif [ "$BRANCH_TYPE" = "local" ]; then \
+        if [ ! -f /tmp/local_src/python/pyproject.toml ]; then \
+            echo "BRANCH_TYPE=local requires the full SGLang source tree in the build context; current context does not include python/pyproject.toml." && exit 1; \
+        fi; \
+        cp -r /tmp/local_src /sgl-workspace/sglang; \
+    else \
+        mkdir -p /tmp/sglang-src && cd /tmp/sglang-src && \
+        wget -q -t 5 -T 30 https://${GITHUB_ARTIFACTORY}/sgl-project/sglang/archive/refs/tags/v${SGL_VERSION}.tar.gz -O sglang.tar.gz && \
+        tar -xzf sglang.tar.gz && \
+        mv sglang-${SGL_VERSION} /sgl-workspace/sglang; \
+    fi \
+ && rm -rf /tmp/local_src /tmp/sglang-src
+#
+# This RTX 4090 CUDA 12.4 variant is pinned to the package set validated in the
+# working venv: sglang 0.5.6 + sgl-kernel 0.3.18.post2 +
+# torch 2.9.1 + flashinfer 0.5.3.
+RUN --mount=type=cache,target=/root/.cache/pip python3 -m pip install --upgrade pip setuptools wheel html5lib six \
+ && cd sglang \
+ && if [ "$CUDA_VERSION" != "12.4.1" ]; then \
+      echo "Dockerfile.cuda12.4.4090 only supports CUDA 12.4.1, got: $CUDA_VERSION" && exit 1; \
+   fi \
+ && python3 -m pip install \
+      torch==${TORCH_VERSION} \
+      torchaudio==${TORCHAUDIO_VERSION} \
+      torchvision==${TORCHVISION_VERSION} \
+      sgl-kernel==${SGL_KERNEL_VERSION} \
+      flashinfer-python==${FLASHINFER_VERSION} \
+      flashinfer-cubin==${FLASHINFER_VERSION} \
+      cuda-python==${CUDA_PYTHON_VERSION} \
+      cuda-bindings==${CUDA_BINDINGS_VERSION} \
+      cuda-pathfinder==${CUDA_PATHFINDER_VERSION} \
+      nvidia-cudnn-frontend==${NVIDIA_CUDNN_FRONTEND_VERSION} \
+ && if [ "$BUILD_TYPE" = "base" ]; then \
+      python3 -m pip install -e python; \
+   else \
+      python3 -m pip install -e "python[${BUILD_TYPE}]"; \
+   fi \
+ && python3 -m pip install --force-reinstall --no-deps \
+      cuda-python==${CUDA_PYTHON_VERSION} \
+      cuda-bindings==${CUDA_BINDINGS_VERSION} \
+      cuda-pathfinder==${CUDA_PATHFINDER_VERSION} \
+      nvidia-cudnn-frontend==${NVIDIA_CUDNN_FRONTEND_VERSION} \
+      nvidia-nccl-cu12==${SGL_NCCL_VERSION} \
+      nvidia-cudnn-cu12==${SGL_CUDNN_VERSION} \
+      nvidia-nvshmem-cu12==${SGL_NVSHMEM_VERSION} \
+      nvidia-cutlass-dsl==${SGL_CUTLASS_DSL_VERSION} \
+ && if [ "$INSTALL_FLASHINFER_JIT_CACHE" = "1" ]; then \
+      echo "flashinfer-jit-cache is not published in a verified CUDA 12.4 layout; build with INSTALL_FLASHINFER_JIT_CACHE=0." && exit 1; \
+   fi \
+ && FLASHINFER_CUBIN_DOWNLOAD_THREADS=${BUILD_AND_DOWNLOAD_PARALLEL} FLASHINFER_LOGGING_LEVEL=warning python3 -m flashinfer --download-cubin
+
+# RTX 4090 is Ada (sm_89) and this image intentionally excludes DeepEP.
+# DeepEP targets expert-parallel NVLink/RDMA deployments rather than this single-card path.
+# Likewise, Mooncake/NIXL disaggregation helpers and RDMA profiling tools are omitted.
+
+# Python tools
+RUN --mount=type=cache,target=/root/.cache/pip python3 -m pip install \
+    datamodel_code_generator \
+    pre-commit \
+    pytest \
+    black \
+    isort \
+    icdiff \
+    uv \
+    wheel \
+    scikit-build-core \
+    py-spy
+
+# Keep the CUDA user-space package set aligned with the verified 0.5.6 environment.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3 -m pip install --force-reinstall --no-deps \
+    nvidia-nccl-cu12==${SGL_NCCL_VERSION} \
+    nvidia-cudnn-cu12==${SGL_CUDNN_VERSION} \
+    nvidia-nvshmem-cu12==${SGL_NVSHMEM_VERSION} \
+    nvidia-cutlass-dsl==${SGL_CUTLASS_DSL_VERSION}
+
+# Install development tools and utilities
+RUN --mount=type=cache,target=/var/cache/apt apt-get update && apt-get install -y \
+    gdb \
+    ninja-build \
+    vim \
+    tmux \
+    htop \
+    wget \
+    curl \
+    locales \
+    lsof \
+    git \
+    git-lfs \
+    zsh \
+    tree \
+    silversearcher-ag \
+    cloc \
+    unzip \
+    pkg-config \
+    libssl-dev \
+    bear \
+    ccache \
+    less \
+    gnuplot \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
+
+# Set up locale
+RUN locale-gen en_US.UTF-8
+ENV LANG=en_US.UTF-8
+ENV LANGUAGE=en_US:en
+ENV LC_ALL=en_US.UTF-8
+
+# Install minimal Python packages
+RUN --mount=type=cache,target=/root/.cache/pip python3 -m pip install --break-system-packages \
+    pandas \
+    matplotlib \
+    tabulate \
+    termplotlib
+
+# Install diff-so-fancy
+RUN curl -LSso /usr/local/bin/diff-so-fancy https://${GITHUB_ARTIFACTORY}/so-fancy/diff-so-fancy/releases/download/v1.4.4/diff-so-fancy \
+    && chmod +x /usr/local/bin/diff-so-fancy
+
+# Install clang-format
+RUN curl -LSso /usr/local/bin/clang-format https://${GITHUB_ARTIFACTORY}/muttleyxd/clang-tools-static-binaries/releases/download/master-32d3ac78/clang-format-16_linux-amd64 \
+    && chmod +x /usr/local/bin/clang-format
+
+# Install clangd
+RUN curl -L https://${GITHUB_ARTIFACTORY}/clangd/clangd/releases/download/18.1.3/clangd-linux-18.1.3.zip -o clangd.zip \
+    && unzip clangd.zip \
+    && cp -r clangd_18.1.3/bin/* /usr/local/bin/ \
+    && cp -r clangd_18.1.3/lib/* /usr/local/lib/ \
+    && rm -rf clangd_18.1.3 clangd.zip
+
+# Install CMake
+RUN CMAKE_VERSION=3.31.1 \
+    && ARCH=$(uname -m) \
+    && CMAKE_INSTALLER="cmake-${CMAKE_VERSION}-linux-${ARCH}" \
+    && wget -q "https://${GITHUB_ARTIFACTORY}/Kitware/CMake/releases/download/v${CMAKE_VERSION}/${CMAKE_INSTALLER}.tar.gz" \
+    && tar -xzf "${CMAKE_INSTALLER}.tar.gz" \
+    && cp -r "${CMAKE_INSTALLER}/bin/"* /usr/local/bin/ \
+    && cp -r "${CMAKE_INSTALLER}/share/"* /usr/local/share/ \
+    && rm -rf "${CMAKE_INSTALLER}" "${CMAKE_INSTALLER}.tar.gz"
+
+# Build and install sgl-router (Rust toolchain removed after build to save space)
+RUN --mount=type=cache,target=/root/.cache/pip curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+    && export PATH="/root/.cargo/bin:${PATH}" \
+    && rustc --version && cargo --version \
+    && python3 -m pip install maturin \
+    && cd /sgl-workspace/sglang/sgl-router/bindings/python \
+    && ulimit -n 65536 && maturin build --release --features vendored-openssl --out dist \
+    && python3 -m pip install --force-reinstall dist/*.whl \
+    && rm -rf /root/.cargo /root/.rustup target dist ~/.cargo \
+    && sed -i '/\.cargo\/env/d' /root/.profile /root/.bashrc /root/.zshenv 2>/dev/null || true
+
+
+# Add yank script
+COPY --chown=root:root --chmod=755 docker/configs/yank /usr/local/bin/yank
+
+# Install oh-my-zsh and plugins
+RUN sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended \
+    && git clone https://github.com/zsh-users/zsh-autosuggestions ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-autosuggestions \
+    && git clone https://github.com/zsh-users/zsh-syntax-highlighting.git ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting
+
+# Configure Vim and tmux
+COPY docker/configs/.vimrc /root/.vimrc
+COPY docker/configs/.tmux.conf /root/.tmux.conf
+
+# Configure Git
+COPY docker/configs/.gitconfig /tmp/.gitconfig
+RUN cat /tmp/.gitconfig >> /root/.gitconfig && rm /tmp/.gitconfig
+
+# Configure zsh
+COPY docker/configs/.zshrc /root/.zshrc
+
+RUN set -eux; \
+    curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh | \
+    sed "s|https://github.com|https://${GITHUB_ARTIFACTORY}|g" | \
+    bash -s -- --tag 1.42.4 --to /usr/local/bin
+
+# Set workspace directory
+WORKDIR /sgl-workspace/sglang
